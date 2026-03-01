@@ -79,29 +79,7 @@ public actor ContainerRuntime {
             rootfsSizeInBytes: rootfsSizeInBytes,
             readOnly: readOnly
         ) { config in
-            // Copy configuration from LinuxContainer.Configuration
-            config.cpus = configuration.cpus
-            config.memoryInBytes = configuration.memoryInBytes
-            config.hostname = configuration.hostname
-
-            // Process configuration
-            config.process.arguments = configuration.process.arguments
-            config.process.environmentVariables = configuration.process.environmentVariables
-            config.process.workingDirectory = configuration.process.workingDirectory
-            config.process.user = configuration.process.user
-            config.process.capabilities = configuration.process.capabilities
-            config.process.terminal = configuration.process.terminal
-
-            // Mounts (rootfs + volumes)
-            config.mounts = configuration.mounts
-
-            // Networking
-            config.interfaces = configuration.interfaces
-            config.dns = configuration.dns
-            config.hosts = configuration.hosts
-
-            // Boot log
-            config.bootLog = configuration.bootLog
+            Self.mergeComposeOverrides(configuration, into: &config)
 
             // Capture stdout/stderr for log streaming
             config.process.stdout = stdoutWriter
@@ -124,6 +102,55 @@ public actor ContainerRuntime {
         logger.info("Container started", metadata: ["container": "\(name)"])
     }
 
+    static func mergeComposeOverrides(
+        _ overrides: LinuxContainer.Configuration,
+        into config: inout LinuxContainer.Configuration
+    ) {
+        let defaultConfiguration = LinuxContainer.Configuration()
+
+        // Only apply explicit overrides from compose config; preserve image defaults.
+        if overrides.cpus != defaultConfiguration.cpus {
+            config.cpus = overrides.cpus
+        }
+        if overrides.memoryInBytes != defaultConfiguration.memoryInBytes {
+            config.memoryInBytes = overrides.memoryInBytes
+        }
+        if overrides.hostname != defaultConfiguration.hostname {
+            config.hostname = overrides.hostname
+        }
+
+        if overrides.process.arguments != defaultConfiguration.process.arguments {
+            config.process.arguments = overrides.process.arguments
+        }
+        if overrides.process.environmentVariables != defaultConfiguration.process.environmentVariables {
+            config.process.environmentVariables = overrides.process.environmentVariables
+        }
+        if overrides.process.workingDirectory != defaultConfiguration.process.workingDirectory {
+            config.process.workingDirectory = overrides.process.workingDirectory
+        }
+        if overrides.process.terminal != defaultConfiguration.process.terminal {
+            config.process.terminal = overrides.process.terminal
+        }
+
+        // Mounts (rootfs + binds/volumes)
+        config.mounts = overrides.mounts
+
+        // Networking/hosts overrides (if provided).
+        if !overrides.interfaces.isEmpty {
+            config.interfaces = overrides.interfaces
+        }
+        if let dns = overrides.dns {
+            config.dns = dns
+        }
+        if let hosts = overrides.hosts {
+            config.hosts = hosts
+        }
+
+        if let bootLog = overrides.bootLog {
+            config.bootLog = bootLog
+        }
+    }
+
     /// Stop the container gracefully
     public func stop(timeout: Duration = .seconds(10)) async throws {
         guard let container = self.container else {
@@ -134,7 +161,27 @@ public actor ContainerRuntime {
         logger.info("Stopping container", metadata: ["container": "\(name)"])
 
         do {
-            try await container.stop()
+            if timeout <= .zero {
+                try await container.stop()
+            } else {
+                let timeoutDescription = "\(timeout)"
+                let containerName = name
+                try await withThrowingTaskGroup(of: Void.self) { group in
+                    group.addTask {
+                        try await container.stop()
+                    }
+                    group.addTask {
+                        try await Task.sleep(for: timeout)
+                        throw ContainerError.failedToStop(
+                            "Timed out after \(timeoutDescription) while stopping \(containerName)"
+                        )
+                    }
+
+                    _ = try await group.next()
+                    group.cancelAll()
+                }
+            }
+
             self.isRunning = false
             self.container = nil
 

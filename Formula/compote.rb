@@ -27,6 +27,28 @@ class Compote < Formula
     generate_completions_from_executable(bin/"compote", "--generate-completion-script")
   end
 
+  def post_install
+    # Compote uses Virtualization.framework and requires entitlements to be present on the binary.
+    # Homebrew builds are not automatically codesigned with custom entitlements, so we apply an
+    # ad-hoc signature with the required entitlements. This satisfies the runtime entitlement check.
+    (share/"compote").mkpath
+    entitlements = share/"compote/compote.entitlements.plist"
+    entitlements.write <<~EOS
+      <?xml version="1.0" encoding="UTF-8"?>
+      <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+      <plist version="1.0">
+      <dict>
+        <key>com.apple.security.virtualization</key>
+        <true/>
+        <key>com.apple.security.hypervisor</key>
+        <true/>
+      </dict>
+      </plist>
+    EOS
+
+    system "codesign", "--force", "--sign", "-", "--entitlements", entitlements, bin/"compote"
+  end
+
   def caveats
     <<~EOS
       Compote uses Apple's Containerization framework to run Linux containers on macOS.

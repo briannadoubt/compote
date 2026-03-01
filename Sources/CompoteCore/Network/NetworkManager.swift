@@ -7,6 +7,7 @@ public enum NetworkError: Error, CustomStringConvertible {
     case failedToCreate(String)
     case failedToConnect(String)
     case notFound(String)
+    case addressPoolExhausted(String)
 
     public var description: String {
         switch self {
@@ -16,6 +17,8 @@ public enum NetworkError: Error, CustomStringConvertible {
             return "Failed to connect to network: \(msg)"
         case .notFound(let name):
             return "Network not found: \(name)"
+        case .addressPoolExhausted(let name):
+            return "No available IPv4 addresses left in network: \(name)"
         }
     }
 }
@@ -32,6 +35,7 @@ public actor NetworkManager {
         public let subnet: String
         public let gateway: String
         public var containers: Set<String>
+        public var ipAllocations: [String: String]
         public let network: ContainerManager.Network?
     }
 
@@ -92,6 +96,7 @@ public actor NetworkManager {
                 subnet: subnet,
                 gateway: gateway,
                 containers: [],
+                ipAllocations: [:],
                 network: network
             )
             networks[name] = info
@@ -115,16 +120,26 @@ public actor NetworkManager {
             throw NetworkError.notFound(networkName)
         }
 
+        if let existing = info.ipAllocations[containerID] {
+            logger.debug("Container already connected to network", metadata: [
+                "container": "\(containerID)",
+                "network": "\(networkName)",
+                "ip": "\(existing)"
+            ])
+            return existing
+        }
+
         logger.debug("Connecting container to network", metadata: [
             "container": "\(containerID)",
             "network": "\(networkName)"
         ])
 
-        info.containers.insert(containerID)
-        networks[networkName] = info
-
         // Allocate IP address
-        let ipAddress = allocateIP(network: info, containerID: containerID)
+        let ipAddress = try allocateIP(network: info)
+
+        info.containers.insert(containerID)
+        info.ipAllocations[containerID] = ipAddress
+        networks[networkName] = info
 
         logger.info("Container connected to network", metadata: [
             "container": "\(containerID)",
@@ -135,19 +150,46 @@ public actor NetworkManager {
         return ipAddress
     }
 
+    /// Disconnect container from network
+    public func disconnectContainer(
+        containerID: String,
+        networkName: String
+    ) async {
+        guard var info = networks[networkName] else {
+            logger.debug("Network does not exist for disconnect", metadata: ["network": "\(networkName)"])
+            return
+        }
+
+        info.containers.remove(containerID)
+        info.ipAllocations.removeValue(forKey: containerID)
+        networks[networkName] = info
+
+        logger.debug("Container disconnected from network", metadata: [
+            "container": "\(containerID)",
+            "network": "\(networkName)"
+        ])
+    }
+
     /// Remove network
-    public func removeNetwork(name: String) async throws {
+    public func removeNetwork(name: String, force: Bool = false) async throws {
         guard let info = networks[name] else {
             logger.debug("Network does not exist", metadata: ["network": "\(name)"])
             return
         }
 
-        guard info.containers.isEmpty else {
+        guard info.containers.isEmpty || force else {
             logger.warning("Network still has connected containers", metadata: [
                 "network": "\(name)",
                 "containers": "\(info.containers.count)"
             ])
             return
+        }
+
+        if !info.containers.isEmpty && force {
+            logger.warning("Force removing network with connected containers", metadata: [
+                "network": "\(name)",
+                "containers": "\(info.containers.count)"
+            ])
         }
 
         logger.info("Removing network", metadata: ["network": "\(name)"])
@@ -164,16 +206,28 @@ public actor NetworkManager {
         return networks
     }
 
-    // Simple IP allocation (incrementing from gateway)
-    private func allocateIP(network: NetworkInfo, containerID: String) -> String {
+    // Allocate the first available IPv4 in the network (/24-style heuristic)
+    private func allocateIP(network: NetworkInfo) throws -> String {
         let baseIP = network.gateway
         let components = baseIP.split(separator: ".")
         guard components.count == 4,
               let lastOctet = Int(components[3]) else {
             return baseIP
         }
+        let prefix = "\(components[0]).\(components[1]).\(components[2])"
+        let start = max(lastOctet + 1, 2)
+        guard start <= 254 else {
+            throw NetworkError.addressPoolExhausted(network.name)
+        }
+        let usedIPs = Set(network.ipAllocations.values)
 
-        let newIP = "\(components[0]).\(components[1]).\(components[2]).\(lastOctet + network.containers.count + 1)"
-        return newIP
+        for octet in start...254 {
+            let candidate = "\(prefix).\(octet)"
+            if !usedIPs.contains(candidate) {
+                return candidate
+            }
+        }
+
+        throw NetworkError.addressPoolExhausted(network.name)
     }
 }

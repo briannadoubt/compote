@@ -48,16 +48,18 @@ public actor StateManager {
         public let id: String
         public let name: String
         public let imageReference: String
-        public let serviceName: String?
-        public let replicaIndex: Int?
+        public let serviceName: String
+        public let replicaIndex: Int
+        public let isRunning: Bool
         public let createdAt: Date
 
         public init(
             id: String,
             name: String,
             imageReference: String,
-            serviceName: String? = nil,
-            replicaIndex: Int? = nil,
+            serviceName: String,
+            replicaIndex: Int,
+            isRunning: Bool,
             createdAt: Date = Date()
         ) {
             self.id = id
@@ -65,6 +67,7 @@ public actor StateManager {
             self.imageReference = imageReference
             self.serviceName = serviceName
             self.replicaIndex = replicaIndex
+            self.isRunning = isRunning
             self.createdAt = createdAt
         }
     }
@@ -167,7 +170,8 @@ public actor StateManager {
             encoder.dateEncodingStrategy = .iso8601
 
             let data = try encoder.encode(state)
-            try data.write(to: stateFile)
+            // Atomic write prevents partially-written state files on crash/interruption.
+            try data.write(to: stateFile, options: .atomic)
 
             logger.info("State saved", metadata: ["file": "\(stateFile.path)"])
         } catch {
@@ -201,6 +205,14 @@ public actor StateManager {
             ])
 
             return state
+        } catch let decodingError as DecodingError {
+            // Hard schema cutover: incompatible state files are discarded.
+            logger.warning("State schema mismatch, clearing stale state file", metadata: [
+                "file": "\(stateFile.path)",
+                "error": "\(decodingError)"
+            ])
+            try? FileManager.default.removeItem(at: stateFile)
+            return nil
         } catch {
             logger.error("Failed to load state", metadata: [
                 "error": "\(error)"
