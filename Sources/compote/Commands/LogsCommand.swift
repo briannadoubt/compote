@@ -66,6 +66,7 @@ struct LogsCommand: ParsableCommand {
             // Create orchestrator
             let orchestrator = try Orchestrator(
                 composeFile: composeFile,
+                composeFileDirectory: URL(fileURLWithPath: composePath).deletingLastPathComponent().path,
                 projectName: project,
                 logger: logger
             )

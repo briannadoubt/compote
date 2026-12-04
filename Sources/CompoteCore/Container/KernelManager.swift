@@ -92,68 +92,61 @@ public actor KernelManager {
 
         let kernelPath = kernelDir.appendingPathComponent(kernelFilename)
 
-        // Check if kernel exists
-        if !FileManager.default.fileExists(atPath: kernelPath.path) {
-            logger.info("Kernel not found at default location, searching system paths...")
-
-            // Try common kernel locations
-            let possiblePaths = [
-                // Apple Containerization framework locations
-                "/usr/share/containerization/kernel/vmlinuz",
-                "/opt/homebrew/share/containerization/kernel/vmlinuz",
-                "/usr/local/share/containerization/kernel/vmlinuz",
-
-                // Kata Containers locations (if installed)
-                "/opt/kata/share/kata-containers/vmlinuz.container",
-                "/usr/share/kata-containers/vmlinuz.container",
-
-                // Custom locations
-                "/usr/local/share/linux-kernel/vmlinuz",
-
-                // Homebrew Cellar paths
-                "/opt/homebrew/Cellar/containerization/*/share/containerization/kernel/vmlinuz",
-                "/usr/local/Cellar/containerization/*/share/containerization/kernel/vmlinuz"
-            ]
-
-            for pathPattern in possiblePaths {
-                // Handle glob patterns
-                if pathPattern.contains("*") {
-                    // This is simplified - in production we'd want proper glob expansion
-                    continue
-                }
-
-                if FileManager.default.fileExists(atPath: pathPattern) {
-                    logger.info("Found kernel at \(pathPattern)")
-                    let kernel = Kernel(
-                        path: URL(fileURLWithPath: pathPattern),
-                        platform: platform,
-                        commandline: Kernel.CommandLine(
-                            kernelArgs: ["console=hvc0", "tsc=reliable"],
-                            initArgs: []
-                        )
-                    )
-                    cachedKernel = kernel
-                    return kernel
-                }
-            }
-
-            logger.error("No Linux kernel found in any known location")
-            throw KernelError.kernelNotFound
+        if let overridePath = ProcessInfo.processInfo.environment["COMPOTE_KERNEL_PATH"], !overridePath.isEmpty,
+           FileManager.default.fileExists(atPath: overridePath) {
+            logger.info("Using kernel override", metadata: ["path": "\(overridePath)"])
+            let kernel = Kernel(
+                path: URL(fileURLWithPath: overridePath),
+                platform: platform,
+                commandline: Kernel.CommandLine(
+                    kernelArgs: ["console=hvc0", "tsc=reliable"],
+                    initArgs: []
+                )
+            )
+            cachedKernel = kernel
+            return kernel
         }
 
-        let kernel = Kernel(
-            path: kernelPath,
-            platform: platform,
-            commandline: Kernel.CommandLine(
-                kernelArgs: ["console=hvc0", "tsc=reliable"],
-                initArgs: []
+        // Prefer kernels installed by Apple's container runtime to reduce
+        // host/guest protocol mismatches with the selected vminit reference.
+        var possiblePaths = [
+            "/usr/share/containerization/kernel/vmlinuz",
+            "/opt/homebrew/share/containerization/kernel/vmlinuz",
+            "/usr/local/share/containerization/kernel/vmlinuz"
+        ]
+
+        for cellarRoot in ["/opt/homebrew/Cellar/containerization", "/usr/local/Cellar/containerization"] {
+            guard let versions = try? FileManager.default.contentsOfDirectory(atPath: cellarRoot) else { continue }
+            for version in versions.sorted(by: >) {
+                possiblePaths.append("\(cellarRoot)/\(version)/share/containerization/kernel/vmlinuz")
+            }
+        }
+
+        possiblePaths.append(contentsOf: [
+            // Additional compatibility/custom paths
+            "/opt/kata/share/kata-containers/vmlinuz.container",
+            "/usr/share/kata-containers/vmlinuz.container",
+            "/usr/local/share/linux-kernel/vmlinuz",
+            kernelPath.path
+        ])
+
+        for path in possiblePaths where FileManager.default.fileExists(atPath: path) {
+            logger.info("Kernel loaded", metadata: ["path": "\(path)"])
+            let kernel = Kernel(
+                path: URL(fileURLWithPath: path),
+                platform: platform,
+                commandline: Kernel.CommandLine(
+                    kernelArgs: ["console=hvc0", "tsc=reliable"],
+                    initArgs: []
+                )
             )
-        )
+            cachedKernel = kernel
+            return kernel
+        }
 
-        cachedKernel = kernel
-        logger.info("Kernel loaded", metadata: ["path": "\(kernelPath.path)"])
+        logger.error("No Linux kernel found in any known location")
+        throw KernelError.kernelNotFound
 
-        return kernel
     }
 
     /// Get initfs reference for ContainerManager
@@ -167,7 +160,9 @@ public actor KernelManager {
         }
 
         // Fallback to a fully-qualified reference (required by Containerization image parser).
-        return "ghcr.io/apple/containerization/vminit:0.13.0"
+        // Keep this aligned with the Containerization Swift package version we build against.
+        // Mismatches can result in guest-agent protocol/schema incompatibilities.
+        return "ghcr.io/apple/containerization/vminit:0.24.5"
     }
 
     nonisolated static func discoverInstalledVminitReference() -> String? {

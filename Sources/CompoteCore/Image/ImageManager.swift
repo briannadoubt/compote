@@ -114,7 +114,8 @@ public actor ImageManager {
         context: String,
         dockerfile: String = "Dockerfile",
         tag: String,
-        buildArgs: [String: String] = [:]
+        buildArgs: [String: String] = [:],
+        baseDirectory: String = FileManager.default.currentDirectoryPath
     ) async throws -> URL {
         logger.info("Building image from Dockerfile", metadata: [
             "context": "\(context)",
@@ -129,9 +130,8 @@ public actor ImageManager {
         } else if context.hasPrefix("~") {
             contextPath = NSString(string: context).expandingTildeInPath
         } else {
-            // Relative path - resolve from current directory
-            let cwd = FileManager.default.currentDirectoryPath
-            contextPath = URL(fileURLWithPath: cwd).appendingPathComponent(context).path
+            // Relative path - resolve from the compose file directory.
+            contextPath = URL(fileURLWithPath: baseDirectory).appendingPathComponent(context).path
         }
 
         let contextURL = URL(fileURLWithPath: contextPath)

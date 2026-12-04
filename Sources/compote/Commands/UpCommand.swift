@@ -33,6 +33,7 @@ struct UpCommand: ParsableCommand {
         let projectNameArg = projectName
         let detachFlag = detach
         let pullFlag = pull
+        let forceRecreateFlag = forceRecreate
         let servicesArg = services
 
         try runAsyncTask {
@@ -65,6 +66,7 @@ struct UpCommand: ParsableCommand {
             // Create orchestrator
             let orchestrator = try Orchestrator(
                 composeFile: composeFile,
+                composeFileDirectory: URL(fileURLWithPath: composePath).deletingLastPathComponent().path,
                 projectName: project,
                 logger: logger
             )
@@ -76,7 +78,8 @@ struct UpCommand: ParsableCommand {
             }
             try await orchestrator.up(
                 services: servicesToStart,
-                detach: detachFlag
+                detach: detachFlag,
+                forceRecreate: forceRecreateFlag
             )
 
             if detachFlag {

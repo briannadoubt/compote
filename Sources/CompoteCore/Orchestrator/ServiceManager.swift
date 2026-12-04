@@ -16,6 +16,7 @@ public struct ServiceManager: Sendable {
         service: Service,
         composeFile: ComposeFile,
         projectName: String,
+        composeFileDirectory: String,
         hostsEntries: [Hosts.Entry]? = nil,
         imageManager: ImageManager,
         volumeManager: VolumeManager,
@@ -39,7 +40,8 @@ public struct ServiceManager: Sendable {
                 context: context,
                 dockerfile: dockerfile,
                 tag: tag,
-                buildArgs: buildArgs
+                buildArgs: buildArgs,
+                baseDirectory: composeFileDirectory
             )
             imageReference = tag
         } else {
@@ -53,9 +55,14 @@ public struct ServiceManager: Sendable {
             config.hostname = serviceName
         }
 
-        // Set command
-        if let command = service.command {
-            config.process.arguments = command.asArray
+        // Apply compose entrypoint/command overrides.
+        // If neither is set, keep image defaults supplied by ContainerManager.
+        let entrypoint = service.entrypoint?.asArray ?? []
+        let command = service.command?.asArray ?? []
+        if !entrypoint.isEmpty {
+            config.process.arguments = entrypoint + command
+        } else if !command.isEmpty {
+            config.process.arguments = command
         }
 
         // Set working directory
@@ -98,6 +105,7 @@ public struct ServiceManager: Sendable {
                     volumeSpec: volumeSpec,
                     serviceName: serviceName,
                     projectName: projectName,
+                    composeFileDirectory: composeFileDirectory,
                     volumeManager: volumeManager
                 )
                 config.mounts.append(mount)
@@ -109,7 +117,8 @@ public struct ServiceManager: Sendable {
             for configRef in configRefs {
                 let mount = try processConfigMount(
                     reference: configRef,
-                    composeFile: composeFile
+                    composeFile: composeFile,
+                    composeFileDirectory: composeFileDirectory
                 )
                 config.mounts.append(mount)
             }
@@ -120,7 +129,8 @@ public struct ServiceManager: Sendable {
             for secretRef in secretRefs {
                 let mount = try processSecretMount(
                     reference: secretRef,
-                    composeFile: composeFile
+                    composeFile: composeFile,
+                    composeFileDirectory: composeFileDirectory
                 )
                 config.mounts.append(mount)
             }
@@ -137,7 +147,8 @@ public struct ServiceManager: Sendable {
 
     private func processConfigMount(
         reference: ServiceConfigReference,
-        composeFile: ComposeFile
+        composeFile: ComposeFile,
+        composeFileDirectory: String
     ) throws -> Mount {
         let source = reference.source
 
@@ -153,7 +164,7 @@ public struct ServiceManager: Sendable {
             throw ServiceError.configFileMissing(source)
         }
 
-        let hostPath = resolveHostPath(filePath)
+        let hostPath = resolveHostPath(filePath, baseDirectory: composeFileDirectory)
         let targetPath = reference.target ?? "/\(source)"
 
         return Mount.share(
@@ -165,7 +176,8 @@ public struct ServiceManager: Sendable {
 
     private func processSecretMount(
         reference: ServiceSecretReference,
-        composeFile: ComposeFile
+        composeFile: ComposeFile,
+        composeFileDirectory: String
     ) throws -> Mount {
         let source = reference.source
 
@@ -181,7 +193,7 @@ public struct ServiceManager: Sendable {
             throw ServiceError.secretFileMissing(source)
         }
 
-        let hostPath = resolveHostPath(filePath)
+        let hostPath = resolveHostPath(filePath, baseDirectory: composeFileDirectory)
         let targetPath = reference.target ?? "/run/secrets/\(source)"
 
         return Mount.share(
@@ -191,15 +203,14 @@ public struct ServiceManager: Sendable {
         )
     }
 
-    private func resolveHostPath(_ path: String) -> URL {
+    private func resolveHostPath(_ path: String, baseDirectory: String) -> URL {
         if path.hasPrefix("/") {
             return URL(fileURLWithPath: path)
         }
         if path.hasPrefix("~") {
             return URL(fileURLWithPath: NSString(string: path).expandingTildeInPath)
         }
-        let cwd = FileManager.default.currentDirectoryPath
-        return URL(fileURLWithPath: cwd).appendingPathComponent(path)
+        return URL(fileURLWithPath: baseDirectory).appendingPathComponent(path)
     }
 
     /// Parse memory string (e.g., "512m", "1g") to bytes
@@ -226,6 +237,7 @@ public struct ServiceManager: Sendable {
         volumeSpec: String,
         serviceName: String,
         projectName: String,
+        composeFileDirectory: String,
         volumeManager: VolumeManager
     ) async throws -> Mount {
         // Parse volume specification
@@ -241,9 +253,8 @@ public struct ServiceManager: Sendable {
                 let expandedPath = NSString(string: source).expandingTildeInPath
                 hostPath = URL(fileURLWithPath: expandedPath)
             } else {
-                // Relative path - resolve relative to current directory
-                let cwd = FileManager.default.currentDirectoryPath
-                hostPath = URL(fileURLWithPath: cwd).appendingPathComponent(source)
+                // Relative path - resolve relative to compose file directory
+                hostPath = URL(fileURLWithPath: composeFileDirectory).appendingPathComponent(source)
             }
 
             // Create bind mount

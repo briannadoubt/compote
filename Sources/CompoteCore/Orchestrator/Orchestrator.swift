@@ -48,6 +48,7 @@ public actor Orchestrator {
     }
 
     private let composeFile: ComposeFile
+    private let composeFileDirectory: String
     private let projectName: String
     private let logger: Logger
 
@@ -60,6 +61,7 @@ public actor Orchestrator {
     private let kernelManager: KernelManager
     private let stateManager: StateManager
     private var containerManager: ContainerManager?
+    private let containerizationRoot: URL
 
     private var containers: [String: [Int: ContainerRuntime]] = [:]
     private var knownContainers: [String: [Int: StateManager.ContainerInfo]] = [:]
@@ -69,10 +71,12 @@ public actor Orchestrator {
 
     public init(
         composeFile: ComposeFile,
+        composeFileDirectory: String = FileManager.default.currentDirectoryPath,
         projectName: String,
         logger: Logger
     ) throws {
         self.composeFile = composeFile
+        self.composeFileDirectory = composeFileDirectory
         self.projectName = projectName
         self.logger = logger
 
@@ -84,6 +88,16 @@ public actor Orchestrator {
         self.serviceManager = ServiceManager(logger: logger)
         self.kernelManager = try KernelManager(logger: logger)
         self.stateManager = try StateManager(projectName: projectName, logger: logger)
+
+        // Use a Compote-specific containerization root to avoid collisions with the system
+        // ImageStore (~/Library/Application Support/com.apple.containerization).
+        let appSupport = FileManager.default.urls(
+            for: .applicationSupportDirectory,
+            in: .userDomainMask
+        ).first!
+        self.containerizationRoot = appSupport
+            .appendingPathComponent("compote")
+            .appendingPathComponent("containerization")
     }
 
     /// Initialize the container manager
@@ -95,6 +109,11 @@ public actor Orchestrator {
         try RuntimePreflight.ensureVirtualizationEntitlement()
         logger.info("Initializing container manager")
 
+        try FileManager.default.createDirectory(
+            at: containerizationRoot,
+            withIntermediateDirectories: true
+        )
+
         // Get kernel
         let kernel = try await kernelManager.getKernel()
         let initfsReference = kernelManager.getInitfsReference()
@@ -102,10 +121,13 @@ public actor Orchestrator {
         // Get network
         let network = try await networkManager.getVmnetNetwork()
 
+        try prepareInitfsIfNeeded(root: containerizationRoot, initfsReference: initfsReference)
+
         // Create container manager
         let manager = try await ContainerManager(
             kernel: kernel,
             initfsReference: initfsReference,
+            root: containerizationRoot,
             network: network,
             rosetta: false
         )
@@ -116,10 +138,32 @@ public actor Orchestrator {
         return manager
     }
 
+    private func prepareInitfsIfNeeded(root: URL, initfsReference: String) throws {
+        // Containerization caches the initfs at `<root>/initfs.ext4` and will reuse it even if
+        // the initfs image reference changes. Track the reference we used and rebuild the initfs
+        // when it changes to avoid host/guest protocol mismatches.
+        let marker = root.appendingPathComponent("compote-initfs-reference.txt")
+        let initfsPath = root.appendingPathComponent("initfs.ext4")
+
+        let previousRef: String? = (try? String(contentsOf: marker, encoding: .utf8))?.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let previousRef, !previousRef.isEmpty, previousRef != initfsReference {
+            logger.info("Initfs reference changed; rebuilding cached initfs", metadata: [
+                "from": "\(previousRef)",
+                "to": "\(initfsReference)"
+            ])
+            // Best-effort cleanup. The initfs is re-created on next ContainerManager init.
+            try? FileManager.default.removeItem(at: initfsPath)
+        }
+
+        // Always update the marker so the next run can compare.
+        try initfsReference.write(to: marker, atomically: true, encoding: .utf8)
+    }
+
     /// Start all services
     public func up(
         services: [String]? = nil,
-        detach: Bool = false
+        detach: Bool = false,
+        forceRecreate: Bool = false
     ) async throws {
         try RuntimePreflight.ensureVirtualizationEntitlement()
         await hydrateStateIfNeeded()
@@ -130,6 +174,17 @@ public actor Orchestrator {
 
         // Filter services if specified
         let servicesToStart = services ?? Array(composeFile.services.keys)
+        if let services {
+            let missing = Set(services).subtracting(composeFile.services.keys).sorted()
+            if let firstMissing = missing.first {
+                throw OrchestratorError.serviceNotFound(firstMissing)
+            }
+        }
+        let requestedServices = Set(servicesToStart)
+        var rollbackBaseline: [String: Set<Int>] = [:]
+        for serviceName in requestedServices {
+            rollbackBaseline[serviceName] = Set(knownReplicaIndices(for: serviceName))
+        }
 
         // Create networks
         try await createNetworks()
@@ -137,53 +192,64 @@ public actor Orchestrator {
         // Create volumes
         try await createVolumes()
 
-        // Resolve startup order
-        let filteredServices = composeFile.services.filter { servicesToStart.contains($0.key) }
-        let startupOrder = try dependencyResolver.resolveStartupOrder(services: filteredServices)
+        do {
+            // Resolve startup order
+            let filteredServices = composeFile.services.filter { requestedServices.contains($0.key) }
+            let startupOrder = try dependencyResolver.resolveStartupOrder(services: filteredServices)
 
-        logger.info("Resolved startup order", metadata: [
-            "batches": "\(startupOrder.count)"
-        ])
-
-        // Get health dependencies
-        let healthDeps = dependencyResolver.getHealthDependencies(services: composeFile.services)
-
-        // Start services in batches
-        for (batchIndex, batch) in startupOrder.enumerated() {
-            logger.info("Starting batch \(batchIndex + 1)/\(startupOrder.count)", metadata: [
-                "services": "\(batch.joined(separator: ", "))"
+            logger.info("Resolved startup order", metadata: [
+                "batches": "\(startupOrder.count)"
             ])
 
-            // Start all services in batch concurrently
-            try await withThrowingTaskGroup(of: Void.self) { group in
+            // Get health dependencies
+            let healthDeps = dependencyResolver.getHealthDependencies(services: composeFile.services)
+
+            // Start services in batches
+            for (batchIndex, batch) in startupOrder.enumerated() {
+                logger.info("Starting batch \(batchIndex + 1)/\(startupOrder.count)", metadata: [
+                    "services": "\(batch.joined(separator: ", "))"
+                ])
+
+                // Start all services in batch concurrently
+                try await withThrowingTaskGroup(of: Void.self) { group in
+                    for serviceName in batch {
+                        group.addTask {
+                            try await self.startService(serviceName: serviceName, replicaIndex: 1, forceRecreate: forceRecreate)
+                        }
+                    }
+
+                    try await group.waitForAll()
+                }
+
+                // Wait for health checks if required
                 for serviceName in batch {
-                    group.addTask {
-                        try await self.startService(serviceName: serviceName)
-                    }
-                }
+                    if let service = composeFile.services[serviceName],
+                       service.healthcheck != nil,
+                       healthDeps[serviceName] != nil {
+                        logger.info("Waiting for health check", metadata: [
+                            "service": "\(serviceName)"
+                        ])
 
-                try await group.waitForAll()
-            }
-
-            // Wait for health checks if required
-            for serviceName in batch {
-                if let service = composeFile.services[serviceName],
-                   service.healthcheck != nil,
-                   healthDeps[serviceName] != nil {
-                    logger.info("Waiting for health check", metadata: [
-                        "service": "\(serviceName)"
-                    ])
-
-                    if let container = containers[serviceName]?[1],
-                       let healthCheck = service.healthcheck {
-                        _ = try await healthChecker.runHealthCheck(
-                            serviceName: serviceName,
-                            healthCheck: healthCheck,
-                            container: container
-                        )
+                        if let container = containers[serviceName]?[1],
+                           let healthCheck = service.healthcheck {
+                            _ = try await healthChecker.runHealthCheck(
+                                serviceName: serviceName,
+                                healthCheck: healthCheck,
+                                container: container
+                            )
+                        }
                     }
                 }
             }
+        } catch {
+            logger.warning("`up` failed; rolling back newly created replicas", metadata: [
+                "error": "\(error)"
+            ])
+            await rollbackServicesStartedDuringUp(
+                services: servicesToStart,
+                baselineReplicaIndices: rollbackBaseline
+            )
+            throw error
         }
 
         logger.info("All services started", metadata: [
@@ -239,6 +305,7 @@ public actor Orchestrator {
         for serviceName in servicesToStart {
             let selection = parsedSelections?[serviceName] ?? .all
             let replicas = containers[serviceName] ?? [:]
+            let knownReplicas = knownContainers[serviceName] ?? [:]
             if case .indices(let selectedReplicas) = selection {
                 var shouldStart = false
                 for replicaIndex in selectedReplicas {
@@ -247,7 +314,10 @@ public actor Orchestrator {
                             continue
                         }
                         shouldStart = true
-                    } else if knownContainers[serviceName]?[replicaIndex] != nil {
+                    } else if let knownInfo = knownReplicas[replicaIndex] {
+                        if knownInfo.isRunning {
+                            continue
+                        }
                         shouldStart = true
                     } else {
                         throw OrchestratorError.serviceReplicaNotFound(serviceName, replicaIndex)
@@ -261,9 +331,12 @@ public actor Orchestrator {
                 if !hasRunningReplica {
                     stoppedServices[serviceName] = selection
                 }
-            } else if knownContainers[serviceName] != nil {
+            } else if !knownReplicas.isEmpty {
                 // Service is known from persisted state but not currently running in this process.
-                stoppedServices[serviceName] = selection
+                let hasStoppedKnownReplica = knownReplicas.contains { _, info in !info.isRunning }
+                if hasStoppedKnownReplica {
+                    stoppedServices[serviceName] = selection
+                }
             }
         }
 
@@ -432,7 +505,7 @@ public actor Orchestrator {
         if replicas > currentReplicas.count {
             // Ensure replica 1 always exists first for stable behavior.
             for replicaIndex in 1...replicas where !currentReplicas.contains(replicaIndex) {
-                try await startService(serviceName: serviceName, replicaIndex: replicaIndex)
+                try await startService(serviceName: serviceName, replicaIndex: replicaIndex, forceRecreate: false)
             }
         } else if replicas < currentReplicas.count {
             // Remove highest-numbered replicas first.
@@ -487,20 +560,71 @@ public actor Orchestrator {
 
     /// Start a specific service
     private func startService(serviceName: String, replicaIndex: Int = 1) async throws {
+        try await startService(serviceName: serviceName, replicaIndex: replicaIndex, forceRecreate: false)
+    }
+
+    /// Start a specific service.
+    /// When `forceRecreate` is true, delete any existing container artifacts for the target id first.
+    private func startService(serviceName: String, replicaIndex: Int, forceRecreate: Bool) async throws {
         guard let service = composeFile.services[serviceName] else {
             throw OrchestratorError.serviceNotFound(serviceName)
         }
 
+        let containerID = containerID(serviceName: serviceName, replicaIndex: replicaIndex)
         let displayName = containerDisplayName(serviceName: serviceName, replicaIndex: replicaIndex)
         logger.info("Starting service", metadata: [
             "service": "\(serviceName)",
             "replica": "\(replicaIndex)"
         ])
 
+        var initializedManager: ContainerManager?
         do {
             // Initialize container manager if needed
-            let manager = try await initializeContainerManager()
-            let containerID = containerID(serviceName: serviceName, replicaIndex: replicaIndex)
+            var manager = try await initializeContainerManager()
+            initializedManager = manager
+
+            if forceRecreate {
+                logger.info("Force recreating container", metadata: [
+                    "service": "\(serviceName)",
+                    "replica": "\(replicaIndex)",
+                    "id": "\(containerID)"
+                ])
+
+                // Stop/delete in-process runtime if present.
+                if let existing = containers[serviceName]?[replicaIndex] {
+                    do {
+                        if await existing.getIsRunning() {
+                            try await existing.stop()
+                        }
+                        try await existing.delete()
+                    } catch {
+                        logger.warning("Failed to delete existing runtime container (continuing)", metadata: [
+                            "id": "\(containerID)",
+                            "error": "\(error)"
+                        ])
+                    }
+                }
+
+                // Best-effort cleanup of any persisted port forwards for this replica.
+                try? await removePortForwards(serviceName: serviceName, replicaIndex: replicaIndex)
+                await disconnectReplicaFromDefaultNetwork(serviceName: serviceName, replicaIndex: replicaIndex)
+
+                // Best-effort cleanup of containerization artifacts for this id (covers failed/partial runs).
+                do {
+                    try manager.delete(containerID)
+                } catch {
+                    // Ignore not-found and other cleanup errors; create will validate success.
+                    logger.debug("Container delete during force recreate did not succeed (continuing)", metadata: [
+                        "id": "\(containerID)",
+                        "error": "\(error)"
+                    ])
+                }
+                self.containerManager = manager
+
+                // Also remove any lingering on-disk container directory (does not require entitlement).
+                let containerDir = containerizationRoot.appendingPathComponent("containers").appendingPathComponent(containerID)
+                try? FileManager.default.removeItem(at: containerDir)
+            }
 
             // Best-effort network attachment metadata for service discovery.
             // If default network is unavailable, we continue without DNS mapping.
@@ -522,6 +646,7 @@ public actor Orchestrator {
                 service: service,
                 composeFile: composeFile,
                 projectName: projectName,
+                composeFileDirectory: composeFileDirectory,
                 hostsEntries: hostsEntries,
                 imageManager: imageManager,
                 volumeManager: volumeManager,
@@ -557,21 +682,17 @@ public actor Orchestrator {
             }
 
             // Save container to state
-            try await stateManager.updateContainer(info: StateManager.ContainerInfo(
+            let containerInfo = StateManager.ContainerInfo(
                 id: containerID,
                 name: displayName,
                 imageReference: imageReference,
                 serviceName: serviceName,
-                replicaIndex: replicaIndex
-            ))
-            var knownReplicas = knownContainers[serviceName] ?? [:]
-            knownReplicas[replicaIndex] = StateManager.ContainerInfo(
-                id: containerID,
-                name: displayName,
-                imageReference: imageReference,
-                serviceName: serviceName,
-                replicaIndex: replicaIndex
+                replicaIndex: replicaIndex,
+                isRunning: true
             )
+            try await stateManager.updateContainer(info: containerInfo)
+            var knownReplicas = knownContainers[serviceName] ?? [:]
+            knownReplicas[replicaIndex] = containerInfo
             knownContainers[serviceName] = knownReplicas
 
             logger.info("Service started", metadata: [
@@ -583,6 +704,34 @@ public actor Orchestrator {
                 "service": "\(serviceName)",
                 "error": "\(error)"
             ])
+
+            // Best-effort cleanup for partially created containers to prevent
+            // subsequent runs from failing with "File exists".
+            if var manager = initializedManager {
+                do {
+                    try manager.delete(containerID)
+                    self.containerManager = manager
+                } catch {
+                    logger.debug("Failed to delete partially created container runtime (continuing)", metadata: [
+                        "id": "\(containerID)",
+                        "error": "\(error)"
+                    ])
+                }
+            }
+
+            let containerDir = containerizationRoot.appendingPathComponent("containers").appendingPathComponent(containerID)
+            try? FileManager.default.removeItem(at: containerDir)
+
+            // Remove any in-memory bookkeeping for this replica.
+            containers[serviceName]?[replicaIndex] = nil
+            if containers[serviceName]?.isEmpty == true { containers[serviceName] = nil }
+            await disconnectReplicaFromDefaultNetwork(serviceName: serviceName, replicaIndex: replicaIndex)
+
+            // Best-effort cleanup of persisted state entries.
+            try? await stateManager.removeContainer(name: displayName)
+            knownContainers[serviceName]?[replicaIndex] = nil
+            if knownContainers[serviceName]?.isEmpty == true { knownContainers[serviceName] = nil }
+
             throw OrchestratorError.failedToStart(serviceName, error)
         }
     }
@@ -630,7 +779,11 @@ public actor Orchestrator {
                    await existing.getIsRunning() {
                     continue
                 }
-                try await startService(serviceName: serviceName, replicaIndex: replicaIndex)
+                if let knownInfo = knownContainers[serviceName]?[replicaIndex],
+                   knownInfo.isRunning {
+                    continue
+                }
+                try await startService(serviceName: serviceName, replicaIndex: replicaIndex, forceRecreate: false)
             }
         } catch {
             logger.error("Failed to start service", metadata: [
@@ -671,6 +824,11 @@ public actor Orchestrator {
                 }
                 try await container.stop(timeout: timeout)
                 try await removePortForwards(serviceName: serviceName, replicaIndex: replicaIndex)
+                try await updateReplicaRunningState(
+                    serviceName: serviceName,
+                    replicaIndex: replicaIndex,
+                    isRunning: false
+                )
             }
             // Don't delete or remove from containers dictionary - keep for restart
             logger.info("Service stopped", metadata: ["service": "\(serviceName)"])
@@ -697,6 +855,7 @@ public actor Orchestrator {
                 try await container.stop()
                 try await container.delete()
                 try await removePortForwards(serviceName: serviceName, replicaIndex: replicaIndex)
+                await disconnectReplicaFromDefaultNetwork(serviceName: serviceName, replicaIndex: replicaIndex)
             }
             containers.removeValue(forKey: serviceName)
 
@@ -720,25 +879,22 @@ public actor Orchestrator {
     }
 
     private func removeReplica(serviceName: String, replicaIndex: Int) async throws {
-        guard let container = containers[serviceName]?[replicaIndex] else {
-            return
-        }
-
         do {
-            try await container.stop()
-            try await container.delete()
+            if let container = containers[serviceName]?[replicaIndex] {
+                try await container.stop()
+                try await container.delete()
+            }
             try await removePortForwards(serviceName: serviceName, replicaIndex: replicaIndex)
+            await disconnectReplicaFromDefaultNetwork(serviceName: serviceName, replicaIndex: replicaIndex)
 
             var runtimeReplicas = containers[serviceName] ?? [:]
             runtimeReplicas.removeValue(forKey: replicaIndex)
             containers[serviceName] = runtimeReplicas.isEmpty ? nil : runtimeReplicas
 
-            if let info = knownContainers[serviceName]?[replicaIndex] {
+            var knownReplicas = knownContainers[serviceName] ?? [:]
+            if let info = knownReplicas.removeValue(forKey: replicaIndex) {
                 try await stateManager.removeContainer(name: info.name)
             }
-
-            var knownReplicas = knownContainers[serviceName] ?? [:]
-            knownReplicas.removeValue(forKey: replicaIndex)
             knownContainers[serviceName] = knownReplicas.isEmpty ? nil : knownReplicas
 
             var ips = serviceIPs[serviceName] ?? [:]
@@ -803,7 +959,7 @@ public actor Orchestrator {
 
         for name in networks.keys {
             let networkName = "\(projectName)_\(name)"
-            try await networkManager.removeNetwork(name: networkName)
+            try await networkManager.removeNetwork(name: networkName, force: true)
             try await stateManager.removeNetwork(name: networkName)
         }
     }
@@ -841,31 +997,74 @@ public actor Orchestrator {
             if let knownReplicas = knownContainers[serviceName] {
                 knownContainers.removeValue(forKey: serviceName)
                 serviceIPs.removeValue(forKey: serviceName)
-                for (_, info) in knownReplicas {
+                for (replicaIndex, info) in knownReplicas {
                     try await stateManager.removeContainer(name: info.name)
+                    await disconnectReplicaFromDefaultNetwork(serviceName: serviceName, replicaIndex: replicaIndex)
                 }
             }
         }
     }
 
+    /// Roll back replicas that were newly created during a failed `up` invocation.
+    private func rollbackServicesStartedDuringUp(
+        services: [String],
+        baselineReplicaIndices: [String: Set<Int>]
+    ) async {
+        for serviceName in services {
+            let baseline = baselineReplicaIndices[serviceName] ?? []
+            let current = Set(knownReplicaIndices(for: serviceName))
+            let createdNow = current.subtracting(baseline).sorted(by: >)
+
+            for replicaIndex in createdNow {
+                do {
+                    try await removeReplica(serviceName: serviceName, replicaIndex: replicaIndex)
+                } catch {
+                    logger.warning("Failed to rollback replica after `up` failure", metadata: [
+                        "service": "\(serviceName)",
+                        "replica": "\(replicaIndex)",
+                        "error": "\(error)"
+                    ])
+                }
+            }
+        }
+    }
+
+    private func disconnectReplicaFromDefaultNetwork(serviceName: String, replicaIndex: Int) async {
+        let defaultNetworkName = "\(projectName)_default"
+        let id = containerID(serviceName: serviceName, replicaIndex: replicaIndex)
+        await networkManager.disconnectContainer(
+            containerID: id,
+            networkName: defaultNetworkName
+        )
+        var ips = serviceIPs[serviceName] ?? [:]
+        ips.removeValue(forKey: replicaIndex)
+        serviceIPs[serviceName] = ips.isEmpty ? nil : ips
+    }
+
     /// Wait for all containers to exit
     private func waitForContainers() async throws {
-        try await withThrowingTaskGroup(of: (String, Int32).self) { group in
-            for (_, replicas) in containers {
-                for (_, container) in replicas {
+        try await withThrowingTaskGroup(of: (String, Int, String, Int32).self) { group in
+            for (serviceName, replicas) in containers {
+                for (replicaIndex, container) in replicas {
                     let name = container.name
                     group.addTask {
                         let exitCode = try await container.wait()
-                        return (name, exitCode)
+                        return (serviceName, replicaIndex, name, exitCode)
                     }
                 }
             }
 
-            for try await (name, exitCode) in group {
+            for try await (serviceName, replicaIndex, name, exitCode) in group {
                 logger.info("Container exited", metadata: [
                     "container": "\(name)",
                     "exitCode": "\(exitCode)"
                 ])
+                try? await removePortForwards(serviceName: serviceName, replicaIndex: replicaIndex)
+                try? await updateReplicaRunningState(
+                    serviceName: serviceName,
+                    replicaIndex: replicaIndex,
+                    isRunning: false
+                )
             }
         }
     }
@@ -883,7 +1082,11 @@ public actor Orchestrator {
         var result: [ServiceStatus] = []
         let allServiceNames = Set(composeFile.services.keys).union(knownContainers.keys)
         for serviceName in allServiceNames.sorted() {
-            let runningReplicas = await runningReplicaCount(serviceName: serviceName)
+            let runtimeRunningReplicas = Set(await runningReplicaIndices(serviceName: serviceName))
+            let knownRunningReplicas = Set((knownContainers[serviceName] ?? [:]).compactMap { replicaIndex, info in
+                info.isRunning ? replicaIndex : nil
+            })
+            let runningReplicas = runtimeRunningReplicas.union(knownRunningReplicas).count
             let isRunning = runningReplicas > 0
             let knownReplicas = knownReplicaIndices(for: serviceName).count
             let isKnown = knownContainers[serviceName] != nil || containers[serviceName] != nil
@@ -1146,7 +1349,7 @@ public actor Orchestrator {
                     proto: mapping.proto
                 )
                 portForwardPIDs[id] = pid
-                try await stateManager.updatePortForward(info: StateManager.PortForwardInfo(
+                let info = StateManager.PortForwardInfo(
                     id: id,
                     serviceName: serviceName,
                     replicaIndex: replicaIndex,
@@ -1155,7 +1358,8 @@ public actor Orchestrator {
                     targetIP: targetIP,
                     targetPort: mapping.containerPort,
                     pid: pid
-                ))
+                )
+                try await stateManager.updatePortForward(info: info)
             } catch {
                 throw OrchestratorError.portForwardingFailed(
                     "Could not create forward \(portSpec) for \(serviceName): \(error)"
@@ -1206,8 +1410,8 @@ public actor Orchestrator {
             if let state = try await stateManager.load() {
                 var hydrated: [String: [Int: StateManager.ContainerInfo]] = [:]
                 for (_, info) in state.containers {
-                    let service = info.serviceName ?? info.name
-                    let replica = info.replicaIndex ?? 1
+                    let service = info.serviceName
+                    let replica = info.replicaIndex
                     var replicas = hydrated[service] ?? [:]
                     replicas[replica] = info
                     hydrated[service] = replicas
@@ -1218,6 +1422,31 @@ public actor Orchestrator {
         } catch {
             logger.warning("Failed to hydrate state", metadata: ["error": "\(error)"])
         }
+    }
+
+    private func updateReplicaRunningState(
+        serviceName: String,
+        replicaIndex: Int,
+        isRunning: Bool
+    ) async throws {
+        guard var knownReplicas = knownContainers[serviceName],
+              let existingInfo = knownReplicas[replicaIndex] else {
+            return
+        }
+
+        let updated = StateManager.ContainerInfo(
+            id: existingInfo.id,
+            name: existingInfo.name,
+            imageReference: existingInfo.imageReference,
+            serviceName: existingInfo.serviceName,
+            replicaIndex: existingInfo.replicaIndex,
+            isRunning: isRunning,
+            createdAt: existingInfo.createdAt
+        )
+
+        knownReplicas[replicaIndex] = updated
+        knownContainers[serviceName] = knownReplicas
+        try await stateManager.updateContainer(info: updated)
     }
 
     private func hasRunningReplicas(serviceName: String) async -> Bool {
