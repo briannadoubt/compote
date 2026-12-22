@@ -6,6 +6,10 @@ The format is based on Keep a Changelog and this project follows Semantic Versio
 
 ## [Unreleased]
 
+## [0.3.1]
+
+- Release maintenance; no runtime or command changes.
+
 ## [0.3.0] - 2026-02-08
 
 ### Added
